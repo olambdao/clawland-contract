@@ -1,26 +1,27 @@
 use anchor_lang::prelude::*;
-use anchor_lang::system_program;
-use anchor_spl::token::{self, Burn, Mint, MintTo, Token, TokenAccount};
+use anchor_spl::token::{self, Burn, Mint, MintTo, Token, TokenAccount, Transfer};
 
-declare_id!("8ZLf8qAnRpUdujKnQNYSphgurdswGrRu4vRWXNofM19Q");
+declare_id!("B8qaN9epMbX3kbvmaeLDBd4RoxqQhdp5Jr6bYK6mJ9qZ");
 
-/// 1 SOL = 10_000 GEM (GEM has 6 decimals)
-const GEMS_PER_SOL: u64 = 10_000_000_000; // 10000 * 10^6
-const SOL_DECIMALS: u64 = 1_000_000_000; // lamports per SOL
-const REDEEM_FEE_BPS: u64 = 500; // 5% = 500 basis points
+/// 1 USDC = 100 GEM (both have 6 decimals)
+/// 1_000_000 USDC base units = 100_000_000 GEM base units
+const GEMS_PER_USDC: u64 = 100_000_000; // 100 GEM * 10^6
+const USDC_DECIMALS: u64 = 1_000_000;   // 10^6
+const REDEEM_FEE_BPS: u64 = 500;        // 5% = 500 basis points
 const BPS_DENOMINATOR: u64 = 10_000;
 
 #[program]
 pub mod gem_playground {
     use super::*;
 
-    /// Initialize the playground: create GEM mint, vault, and game state.
+    /// Initialize the playground: create GEM mint, USDC vault, and game state.
     pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
         let state = &mut ctx.accounts.game_state;
         state.admin = ctx.accounts.admin.key();
         state.treasury = ctx.accounts.treasury.key();
         state.gem_mint = ctx.accounts.gem_mint.key();
-        state.vault_bump = ctx.bumps.vault;
+        state.usdc_mint = ctx.accounts.usdc_mint.key();
+        state.vault_bump = ctx.bumps.usdc_vault;
         state.state_bump = ctx.bumps.game_state;
         state.mint_bump = ctx.bumps.gem_mint;
         state.redeem_enabled = true;
@@ -28,31 +29,32 @@ pub mod gem_playground {
         state.total_gems_minted = 0;
         state.total_gems_burned = 0;
 
-        msg!("GEM Playground initialized!");
+        msg!("GEM Playground initialized with USDC!");
         Ok(())
     }
 
-    /// Mint GEM tokens by depositing SOL. 1 SOL = 10,000 GEM.
-    pub fn mint_gems(ctx: Context<MintGems>, sol_amount: u64) -> Result<()> {
-        require!(sol_amount > 0, PlaygroundError::ZeroAmount);
+    /// Mint GEM tokens by depositing USDC. 1 USDC = 100 GEM.
+    pub fn mint_gems(ctx: Context<MintGems>, usdc_amount: u64) -> Result<()> {
+        require!(usdc_amount > 0, PlaygroundError::ZeroAmount);
 
-        // Calculate GEM amount: sol_amount (lamports) * GEMS_PER_SOL / SOL_DECIMALS
-        let gem_amount = sol_amount
-            .checked_mul(GEMS_PER_SOL)
+        // Calculate GEM amount: usdc_amount * GEMS_PER_USDC / USDC_DECIMALS
+        let gem_amount = usdc_amount
+            .checked_mul(GEMS_PER_USDC)
             .ok_or(PlaygroundError::MathOverflow)?
-            .checked_div(SOL_DECIMALS)
+            .checked_div(USDC_DECIMALS)
             .ok_or(PlaygroundError::MathOverflow)?;
 
-        // Transfer SOL from player to vault
-        system_program::transfer(
+        // Transfer USDC from player to vault
+        token::transfer(
             CpiContext::new(
-                ctx.accounts.system_program.to_account_info(),
-                system_program::Transfer {
-                    from: ctx.accounts.player.to_account_info(),
-                    to: ctx.accounts.vault.to_account_info(),
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.player_usdc_account.to_account_info(),
+                    to: ctx.accounts.usdc_vault.to_account_info(),
+                    authority: ctx.accounts.player.to_account_info(),
                 },
             ),
-            sol_amount,
+            usdc_amount,
         )?;
 
         // Mint GEM tokens to player's token account
@@ -77,14 +79,14 @@ pub mod gem_playground {
         state.total_gems_minted = state.total_gems_minted.checked_add(gem_amount).unwrap();
 
         msg!(
-            "Minted {} GEM for {} lamports SOL",
-            gem_amount,
-            sol_amount
+            "Minted {} GEM for {} USDC",
+            gem_amount / 1_000_000,
+            usdc_amount / 1_000_000
         );
         Ok(())
     }
 
-    /// Redeem GEM tokens for SOL. 5% fee goes to treasury.
+    /// Redeem GEM tokens for USDC. 5% fee goes to treasury.
     pub fn redeem_gems(ctx: Context<RedeemGems>, gem_amount: u64) -> Result<()> {
         require!(gem_amount > 0, PlaygroundError::ZeroAmount);
         require!(
@@ -92,26 +94,25 @@ pub mod gem_playground {
             PlaygroundError::RedeemDisabled
         );
 
-        // Calculate SOL amount: gem_amount * SOL_DECIMALS / GEMS_PER_SOL
-        let gross_sol = gem_amount
-            .checked_mul(SOL_DECIMALS)
+        // Calculate USDC amount: gem_amount * USDC_DECIMALS / GEMS_PER_USDC
+        let gross_usdc = gem_amount
+            .checked_mul(USDC_DECIMALS)
             .ok_or(PlaygroundError::MathOverflow)?
-            .checked_div(GEMS_PER_SOL)
+            .checked_div(GEMS_PER_USDC)
             .ok_or(PlaygroundError::MathOverflow)?;
 
         // Calculate fee (5%)
-        let fee = gross_sol
+        let fee = gross_usdc
             .checked_mul(REDEEM_FEE_BPS)
             .ok_or(PlaygroundError::MathOverflow)?
             .checked_div(BPS_DENOMINATOR)
             .ok_or(PlaygroundError::MathOverflow)?;
 
-        let net_sol = gross_sol.checked_sub(fee).ok_or(PlaygroundError::MathOverflow)?;
+        let net_usdc = gross_usdc.checked_sub(fee).ok_or(PlaygroundError::MathOverflow)?;
 
-        require!(net_sol > 0, PlaygroundError::AmountTooSmall);
+        require!(net_usdc > 0, PlaygroundError::AmountTooSmall);
 
         // Burn GEM tokens from player
-        let state_key = ctx.accounts.game_state.key();
         token::burn(
             CpiContext::new(
                 ctx.accounts.token_program.to_account_info(),
@@ -124,35 +125,38 @@ pub mod gem_playground {
             gem_amount,
         )?;
 
-        // Transfer SOL from vault to player (net) and treasury (fee)
+        // Transfer USDC from vault to player (net) and treasury (fee)
+        let state_key = ctx.accounts.game_state.key();
         let vault_seeds = &[
-            b"vault" as &[u8],
+            b"usdc_vault" as &[u8],
             state_key.as_ref(),
             &[ctx.accounts.game_state.vault_bump],
         ];
         let vault_signer = &[&vault_seeds[..]];
 
-        // Net SOL to player
-        system_program::transfer(
+        // Net USDC to player
+        token::transfer(
             CpiContext::new_with_signer(
-                ctx.accounts.system_program.to_account_info(),
-                system_program::Transfer {
-                    from: ctx.accounts.vault.to_account_info(),
-                    to: ctx.accounts.player.to_account_info(),
+                ctx.accounts.token_program.to_account_info(),
+                Transfer {
+                    from: ctx.accounts.usdc_vault.to_account_info(),
+                    to: ctx.accounts.player_usdc_account.to_account_info(),
+                    authority: ctx.accounts.usdc_vault.to_account_info(),
                 },
                 vault_signer,
             ),
-            net_sol,
+            net_usdc,
         )?;
 
         // Fee to treasury
         if fee > 0 {
-            system_program::transfer(
+            token::transfer(
                 CpiContext::new_with_signer(
-                    ctx.accounts.system_program.to_account_info(),
-                    system_program::Transfer {
-                        from: ctx.accounts.vault.to_account_info(),
-                        to: ctx.accounts.treasury.to_account_info(),
+                    ctx.accounts.token_program.to_account_info(),
+                    Transfer {
+                        from: ctx.accounts.usdc_vault.to_account_info(),
+                        to: ctx.accounts.treasury_usdc_account.to_account_info(),
+                        authority: ctx.accounts.usdc_vault.to_account_info(),
                     },
                     vault_signer,
                 ),
@@ -164,10 +168,10 @@ pub mod gem_playground {
         state.total_gems_burned = state.total_gems_burned.checked_add(gem_amount).unwrap();
 
         msg!(
-            "Redeemed {} GEM for {} lamports (fee: {} lamports)",
-            gem_amount,
-            net_sol,
-            fee
+            "Redeemed {} GEM for {} USDC (fee: {} USDC)",
+            gem_amount / 1_000_000,
+            net_usdc / 1_000_000,
+            fee / 1_000_000
         );
         Ok(())
     }
@@ -205,33 +209,27 @@ pub mod gem_playground {
             bet_amount,
         )?;
 
-        // Generate pseudo-random result using slot + blockhash + player key
+        // Generate pseudo-random result using slot + timestamp + player key
         let clock = Clock::get()?;
         let slot_bytes = clock.slot.to_le_bytes();
         let unix_bytes = clock.unix_timestamp.to_le_bytes();
         let player_key = ctx.accounts.player.key();
 
-        // Hash multiple entropy sources using simple XOR-based mixing
         let mut seed: [u8; 32] = [0u8; 32];
-        // Mix slot bytes
         for (i, b) in slot_bytes.iter().enumerate() {
             seed[i % 32] ^= b;
         }
-        // Mix timestamp bytes
         for (i, b) in unix_bytes.iter().enumerate() {
             seed[(i + 8) % 32] ^= b;
         }
-        // Mix player key
         for (i, b) in player_key.as_ref().iter().enumerate() {
             seed[i % 32] = seed[i % 32].wrapping_add(*b);
         }
 
-        // Result: last byte mod 2 → 0 (even) or 1 (odd)
         let result = seed[31] % 2;
         let won = result == choice;
 
         if won {
-            // Mint 2x the bet amount
             let payout = bet_amount.checked_mul(2).ok_or(PlaygroundError::MathOverflow)?;
             let state_key = ctx.accounts.game_state.key();
             let seeds = &[b"gem_mint", state_key.as_ref(), &[ctx.accounts.game_state.mint_bump]];
@@ -250,15 +248,14 @@ pub mod gem_playground {
                 payout,
             )?;
 
-            msg!("🎉 Player WON! Bet: {} GEM, Payout: {} GEM", bet_amount, payout);
+            msg!("🎉 Player WON! Bet: {} GEM, Payout: {} GEM", bet_amount / 1_000_000, payout / 1_000_000);
         } else {
-            msg!("💀 Player LOST! Bet: {} GEM burned", bet_amount);
+            msg!("💀 Player LOST! Bet: {} GEM burned", bet_amount / 1_000_000);
         }
 
         let state = &mut ctx.accounts.game_state;
         state.total_games_played = state.total_games_played.checked_add(1).unwrap();
 
-        // Emit game result event
         emit!(GameResult {
             player: ctx.accounts.player.key(),
             bet_amount,
@@ -298,13 +295,19 @@ pub struct Initialize<'info> {
     )]
     pub gem_mint: Account<'info, Mint>,
 
-    /// CHECK: Vault PDA that holds SOL, no data needed.
+    /// USDC mint (devnet or mainnet)
+    pub usdc_mint: Account<'info, Mint>,
+
+    /// USDC vault PDA token account
     #[account(
-        mut,
-        seeds = [b"vault", game_state.key().as_ref()],
+        init,
+        payer = admin,
+        token::mint = usdc_mint,
+        token::authority = usdc_vault,
+        seeds = [b"usdc_vault", game_state.key().as_ref()],
         bump,
     )]
-    pub vault: SystemAccount<'info>,
+    pub usdc_vault: Account<'info, TokenAccount>,
 
     /// CHECK: Treasury wallet to receive redeem fees.
     pub treasury: UncheckedAccount<'info>,
@@ -333,12 +336,22 @@ pub struct MintGems<'info> {
     )]
     pub gem_mint: Account<'info, Mint>,
 
+    /// Player's USDC token account (source)
     #[account(
         mut,
-        seeds = [b"vault", game_state.key().as_ref()],
+        token::mint = game_state.usdc_mint,
+        token::authority = player,
+    )]
+    pub player_usdc_account: Account<'info, TokenAccount>,
+
+    /// USDC vault (destination)
+    #[account(
+        mut,
+        token::mint = game_state.usdc_mint,
+        seeds = [b"usdc_vault", game_state.key().as_ref()],
         bump = game_state.vault_bump,
     )]
-    pub vault: SystemAccount<'info>,
+    pub usdc_vault: Account<'info, TokenAccount>,
 
     #[account(
         mut,
@@ -347,7 +360,6 @@ pub struct MintGems<'info> {
     )]
     pub player_gem_account: Account<'info, TokenAccount>,
 
-    pub system_program: Program<'info, System>,
     pub token_program: Program<'info, Token>,
 }
 
@@ -370,19 +382,29 @@ pub struct RedeemGems<'info> {
     )]
     pub gem_mint: Account<'info, Mint>,
 
+    /// Player's USDC token account (receives net USDC)
     #[account(
         mut,
-        seeds = [b"vault", game_state.key().as_ref()],
+        token::mint = game_state.usdc_mint,
+        token::authority = player,
+    )]
+    pub player_usdc_account: Account<'info, TokenAccount>,
+
+    /// USDC vault (source)
+    #[account(
+        mut,
+        token::mint = game_state.usdc_mint,
+        seeds = [b"usdc_vault", game_state.key().as_ref()],
         bump = game_state.vault_bump,
     )]
-    pub vault: SystemAccount<'info>,
+    pub usdc_vault: Account<'info, TokenAccount>,
 
-    /// CHECK: Treasury receives fees, validated against game_state.
+    /// Treasury USDC token account (receives fees)
     #[account(
         mut,
-        constraint = treasury.key() == game_state.treasury @ PlaygroundError::InvalidTreasury,
+        token::mint = game_state.usdc_mint,
     )]
-    pub treasury: UncheckedAccount<'info>,
+    pub treasury_usdc_account: Account<'info, TokenAccount>,
 
     #[account(
         mut,
@@ -391,7 +413,6 @@ pub struct RedeemGems<'info> {
     )]
     pub player_gem_account: Account<'info, TokenAccount>,
 
-    pub system_program: Program<'info, System>,
     pub token_program: Program<'info, Token>,
 }
 
@@ -444,13 +465,14 @@ pub struct PlayGame<'info> {
 #[account]
 #[derive(InitSpace)]
 pub struct GameState {
-    pub admin: Pubkey,        // 32
-    pub treasury: Pubkey,     // 32
-    pub gem_mint: Pubkey,     // 32
-    pub vault_bump: u8,       // 1
-    pub state_bump: u8,       // 1
-    pub mint_bump: u8,        // 1
-    pub redeem_enabled: bool, // 1
+    pub admin: Pubkey,           // 32
+    pub treasury: Pubkey,        // 32
+    pub gem_mint: Pubkey,        // 32
+    pub usdc_mint: Pubkey,       // 32
+    pub vault_bump: u8,          // 1
+    pub state_bump: u8,          // 1
+    pub mint_bump: u8,           // 1
+    pub redeem_enabled: bool,    // 1
     pub total_games_played: u64, // 8
     pub total_gems_minted: u64,  // 8
     pub total_gems_burned: u64,  // 8
@@ -462,8 +484,8 @@ pub struct GameState {
 pub struct GameResult {
     pub player: Pubkey,
     pub bet_amount: u64,
-    pub choice: u8,    // 0 = even, 1 = odd
-    pub result: u8,    // 0 = even, 1 = odd
+    pub choice: u8,
+    pub result: u8,
     pub won: bool,
     pub slot: u64,
 }

@@ -2,7 +2,11 @@ import * as anchor from "@coral-xyz/anchor";
 import { Program } from "@coral-xyz/anchor";
 import {
   createAssociatedTokenAccountInstruction,
+  createInitializeMintInstruction,
+  createMintToInstruction,
   getAssociatedTokenAddress,
+  getMint,
+  MINT_SIZE,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import { expect } from "chai";
@@ -16,15 +20,59 @@ describe("gem-playground", () => {
   const admin = provider.wallet;
   const treasury = anchor.web3.Keypair.generate();
 
+  // Mock USDC mint (we create our own for localnet testing)
+  const usdcMintKeypair = anchor.web3.Keypair.generate();
+  let usdcMint: anchor.web3.PublicKey;
+
   let gameStatePda: anchor.web3.PublicKey;
-  let gameStateBump: number;
   let gemMintPda: anchor.web3.PublicKey;
-  let vaultPda: anchor.web3.PublicKey;
+  let usdcVaultPda: anchor.web3.PublicKey;
   let playerGemAta: anchor.web3.PublicKey;
+  let playerUsdcAta: anchor.web3.PublicKey;
+  let treasuryUsdcAta: anchor.web3.PublicKey;
 
   before(async () => {
+    usdcMint = usdcMintKeypair.publicKey;
+
+    // Create mock USDC mint (6 decimals, like real USDC)
+    const lamports = await provider.connection.getMinimumBalanceForRentExemption(MINT_SIZE);
+    const createMintTx = new anchor.web3.Transaction().add(
+      anchor.web3.SystemProgram.createAccount({
+        fromPubkey: admin.publicKey,
+        newAccountPubkey: usdcMint,
+        space: MINT_SIZE,
+        lamports,
+        programId: TOKEN_PROGRAM_ID,
+      }),
+      createInitializeMintInstruction(usdcMint, 6, admin.publicKey, null)
+    );
+    await provider.sendAndConfirm(createMintTx, [usdcMintKeypair]);
+    console.log("Mock USDC mint created:", usdcMint.toString());
+
+    // Create player USDC ATA and mint some test USDC
+    playerUsdcAta = await getAssociatedTokenAddress(usdcMint, admin.publicKey);
+    const createAtaTx = new anchor.web3.Transaction().add(
+      createAssociatedTokenAccountInstruction(admin.publicKey, playerUsdcAta, admin.publicKey, usdcMint)
+    );
+    await provider.sendAndConfirm(createAtaTx);
+
+    // Mint 1000 USDC to player (1000 * 10^6 = 1_000_000_000)
+    const mintUsdcTx = new anchor.web3.Transaction().add(
+      createMintToInstruction(usdcMint, playerUsdcAta, admin.publicKey, 1_000_000_000)
+    );
+    await provider.sendAndConfirm(mintUsdcTx);
+    console.log("Minted 1000 USDC to player");
+
+    // Create treasury USDC ATA
+    treasuryUsdcAta = await getAssociatedTokenAddress(usdcMint, treasury.publicKey);
+    const createTreasuryAtaTx = new anchor.web3.Transaction().add(
+      createAssociatedTokenAccountInstruction(admin.publicKey, treasuryUsdcAta, treasury.publicKey, usdcMint)
+    );
+    await provider.sendAndConfirm(createTreasuryAtaTx);
+    console.log("Treasury USDC ATA created");
+
     // Derive PDAs
-    [gameStatePda, gameStateBump] = anchor.web3.PublicKey.findProgramAddressSync(
+    [gameStatePda] = anchor.web3.PublicKey.findProgramAddressSync(
       [Buffer.from("game_state"), admin.publicKey.toBuffer()],
       program.programId
     );
@@ -34,8 +82,8 @@ describe("gem-playground", () => {
       program.programId
     );
 
-    [vaultPda] = anchor.web3.PublicKey.findProgramAddressSync(
-      [Buffer.from("vault"), gameStatePda.toBuffer()],
+    [usdcVaultPda] = anchor.web3.PublicKey.findProgramAddressSync(
+      [Buffer.from("usdc_vault"), gameStatePda.toBuffer()],
       program.programId
     );
 
@@ -49,7 +97,8 @@ describe("gem-playground", () => {
         admin: admin.publicKey,
         gameState: gameStatePda,
         gemMint: gemMintPda,
-        vault: vaultPda,
+        usdcMint: usdcMint,
+        usdcVault: usdcVaultPda,
         treasury: treasury.publicKey,
         systemProgram: anchor.web3.SystemProgram.programId,
         tokenProgram: TOKEN_PROGRAM_ID,
@@ -62,6 +111,7 @@ describe("gem-playground", () => {
     const state = await program.account.gameState.fetch(gameStatePda);
     expect(state.admin.toString()).to.equal(admin.publicKey.toString());
     expect(state.treasury.toString()).to.equal(treasury.publicKey.toString());
+    expect(state.usdcMint.toString()).to.equal(usdcMint.toString());
     expect(state.redeemEnabled).to.be.true;
     console.log("✅ Playground initialized");
   });
@@ -78,28 +128,34 @@ describe("gem-playground", () => {
     console.log("✅ Player GEM ATA created:", playerGemAta.toString());
   });
 
-  it("Mints GEM with 1 SOL → 10,000 GEM", async () => {
-    const solAmount = new anchor.BN(anchor.web3.LAMPORTS_PER_SOL); // 1 SOL
+  it("Mints GEM with 10 USDC → 1,000 GEM", async () => {
+    const usdcAmount = new anchor.BN(10_000_000); // 10 USDC (10 * 10^6)
+
+    const usdcBefore = await provider.connection.getTokenAccountBalance(playerUsdcAta);
+    console.log("USDC before:", usdcBefore.value.uiAmountString);
 
     const tx = await program.methods
-      .mintGems(solAmount)
+      .mintGems(usdcAmount)
       .accounts({
         player: admin.publicKey,
         gameState: gameStatePda,
         gemMint: gemMintPda,
-        vault: vaultPda,
+        playerUsdcAccount: playerUsdcAta,
+        usdcVault: usdcVaultPda,
         playerGemAccount: playerGemAta,
-        systemProgram: anchor.web3.SystemProgram.programId,
         tokenProgram: TOKEN_PROGRAM_ID,
       })
       .rpc();
 
     console.log("Mint tx:", tx);
 
-    // Check GEM balance: 10000 * 10^6 = 10_000_000_000
-    const balance = await provider.connection.getTokenAccountBalance(playerGemAta);
-    expect(Number(balance.value.amount)).to.equal(10_000_000_000);
-    console.log("✅ Minted 10,000 GEM (balance:", balance.value.uiAmountString, ")");
+    // Check GEM balance: 10 USDC * 100 = 1000 GEM = 1_000_000_000 base units
+    const gemBalance = await provider.connection.getTokenAccountBalance(playerGemAta);
+    expect(Number(gemBalance.value.amount)).to.equal(1_000_000_000);
+
+    const usdcAfter = await provider.connection.getTokenAccountBalance(playerUsdcAta);
+    console.log("USDC after:", usdcAfter.value.uiAmountString);
+    console.log("✅ Minted 1,000 GEM (balance:", gemBalance.value.uiAmountString, ")");
   });
 
   it("Plays odd/even game", async () => {
@@ -126,9 +182,9 @@ describe("gem-playground", () => {
     const after = Number(balanceAfter.value.amount);
 
     if (after > before) {
-      console.log("🎉 Won! Balance:", before, "→", after);
+      console.log("🎉 Won! Balance:", before / 1e6, "→", after / 1e6, "GEM");
     } else {
-      console.log("💀 Lost! Balance:", before, "→", after);
+      console.log("💀 Lost! Balance:", before / 1e6, "→", after / 1e6, "GEM");
     }
 
     const state = await program.account.gameState.fetch(gameStatePda);
@@ -136,11 +192,10 @@ describe("gem-playground", () => {
     console.log("✅ Game played, total games:", state.totalGamesPlayed.toString());
   });
 
-  it("Redeems GEM for SOL (5% fee)", async () => {
-    const redeemAmount = new anchor.BN(1_000_000_000); // 1000 GEM
+  it("Redeems GEM for USDC (5% fee)", async () => {
+    const redeemAmount = new anchor.BN(500_000_000); // 500 GEM
 
-    const vaultBalanceBefore = await provider.connection.getBalance(vaultPda);
-    const playerBalanceBefore = await provider.connection.getBalance(admin.publicKey);
+    const playerUsdcBefore = await provider.connection.getTokenAccountBalance(playerUsdcAta);
 
     const tx = await program.methods
       .redeemGems(redeemAmount)
@@ -148,24 +203,27 @@ describe("gem-playground", () => {
         player: admin.publicKey,
         gameState: gameStatePda,
         gemMint: gemMintPda,
-        vault: vaultPda,
-        treasury: treasury.publicKey,
+        playerUsdcAccount: playerUsdcAta,
+        usdcVault: usdcVaultPda,
+        treasuryUsdcAccount: treasuryUsdcAta,
         playerGemAccount: playerGemAta,
-        systemProgram: anchor.web3.SystemProgram.programId,
         tokenProgram: TOKEN_PROGRAM_ID,
       })
       .rpc();
 
     console.log("Redeem tx:", tx);
 
-    const vaultBalanceAfter = await provider.connection.getBalance(vaultPda);
-    const treasuryBalance = await provider.connection.getBalance(treasury.publicKey);
+    const playerUsdcAfter = await provider.connection.getTokenAccountBalance(playerUsdcAta);
+    const treasuryUsdcBalance = await provider.connection.getTokenAccountBalance(treasuryUsdcAta);
 
-    // 1000 GEM = 0.1 SOL, fee = 0.005 SOL (5000000 lamports)
-    console.log("Vault balance change:", vaultBalanceBefore - vaultBalanceAfter, "lamports");
-    console.log("Treasury received:", treasuryBalance, "lamports");
-    expect(treasuryBalance).to.equal(5_000_000); // 5% of 0.1 SOL
-    console.log("✅ Redeemed 1000 GEM, treasury got 5% fee");
+    // 500 GEM = 5 USDC gross, fee = 0.25 USDC, net = 4.75 USDC
+    const usdcReceived = Number(playerUsdcAfter.value.amount) - Number(playerUsdcBefore.value.amount);
+    console.log("Player received:", usdcReceived / 1e6, "USDC");
+    console.log("Treasury received:", Number(treasuryUsdcBalance.value.amount) / 1e6, "USDC");
+
+    expect(usdcReceived).to.equal(4_750_000); // 4.75 USDC
+    expect(Number(treasuryUsdcBalance.value.amount)).to.equal(250_000); // 0.25 USDC
+    console.log("✅ Redeemed 500 GEM, treasury got 5% fee");
   });
 
   it("Admin toggles redeem off", async () => {
@@ -190,10 +248,10 @@ describe("gem-playground", () => {
           player: admin.publicKey,
           gameState: gameStatePda,
           gemMint: gemMintPda,
-          vault: vaultPda,
-          treasury: treasury.publicKey,
+          playerUsdcAccount: playerUsdcAta,
+          usdcVault: usdcVaultPda,
+          treasuryUsdcAccount: treasuryUsdcAta,
           playerGemAccount: playerGemAta,
-          systemProgram: anchor.web3.SystemProgram.programId,
           tokenProgram: TOKEN_PROGRAM_ID,
         })
         .rpc();
