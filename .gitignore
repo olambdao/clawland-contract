@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Build artifacts
+target/
+.anchor/
+
+# Environment & secrets
+.env
+*.pem
+test-ledger/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Logs
+*.log
