@@ -10,6 +10,11 @@ const USDC_DECIMALS: u64 = 1_000_000;   // 10^6
 const REDEEM_FEE_BPS: u64 = 500;        // 5% = 500 basis points
 const BPS_DENOMINATOR: u64 = 10_000;
 
+/// 1 SOL = 10,000 GEM (devnet fixed rate)
+/// In base units: 1 lamport = 10 GEM base units
+/// (1 SOL = 10^9 lamports, 10,000 GEM = 10^10 GEM base units → ratio = 10)
+const SOL_TO_GEM_RATIO: u64 = 10;
+
 #[program]
 pub mod gem_playground {
     use super::*;
@@ -82,6 +87,55 @@ pub mod gem_playground {
             "Minted {} GEM for {} USDC",
             gem_amount / 1_000_000,
             usdc_amount / 1_000_000
+        );
+        Ok(())
+    }
+
+    /// Mint GEM tokens by depositing SOL (devnet fixed rate). 1 SOL = 10,000 GEM.
+    pub fn mint_gems_with_sol(ctx: Context<MintGemsWithSol>, sol_amount: u64) -> Result<()> {
+        require!(sol_amount > 0, PlaygroundError::ZeroAmount);
+
+        let gem_amount = sol_amount
+            .checked_mul(SOL_TO_GEM_RATIO)
+            .ok_or(PlaygroundError::MathOverflow)?;
+
+        // Transfer SOL from player to treasury
+        anchor_lang::system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                anchor_lang::system_program::Transfer {
+                    from: ctx.accounts.player.to_account_info(),
+                    to: ctx.accounts.treasury.to_account_info(),
+                },
+            ),
+            sol_amount,
+        )?;
+
+        // Mint GEM tokens to player
+        let state_key = ctx.accounts.game_state.key();
+        let seeds = &[b"gem_mint", state_key.as_ref(), &[ctx.accounts.game_state.mint_bump]];
+        let signer_seeds = &[&seeds[..]];
+
+        token::mint_to(
+            CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                MintTo {
+                    mint: ctx.accounts.gem_mint.to_account_info(),
+                    to: ctx.accounts.player_gem_account.to_account_info(),
+                    authority: ctx.accounts.gem_mint.to_account_info(),
+                },
+                signer_seeds,
+            ),
+            gem_amount,
+        )?;
+
+        let state = &mut ctx.accounts.game_state;
+        state.total_gems_minted = state.total_gems_minted.checked_add(gem_amount).unwrap();
+
+        msg!(
+            "Minted {} GEM for {} SOL (fixed devnet rate)",
+            gem_amount / 1_000_000,
+            sol_amount / 1_000_000_000
         );
         Ok(())
     }
@@ -360,6 +414,43 @@ pub struct MintGems<'info> {
     )]
     pub player_gem_account: Account<'info, TokenAccount>,
 
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
+pub struct MintGemsWithSol<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"game_state", game_state.admin.as_ref()],
+        bump = game_state.state_bump,
+    )]
+    pub game_state: Account<'info, GameState>,
+
+    #[account(
+        mut,
+        seeds = [b"gem_mint", game_state.key().as_ref()],
+        bump = game_state.mint_bump,
+    )]
+    pub gem_mint: Account<'info, Mint>,
+
+    #[account(
+        mut,
+        token::mint = gem_mint,
+        token::authority = player,
+    )]
+    pub player_gem_account: Account<'info, TokenAccount>,
+
+    /// CHECK: Treasury wallet receives SOL deposits.
+    #[account(
+        mut,
+        constraint = treasury.key() == game_state.treasury @ PlaygroundError::InvalidTreasury,
+    )]
+    pub treasury: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
     pub token_program: Program<'info, Token>,
 }
 
